@@ -1,6 +1,7 @@
-// Package catalog is the REST client for catalog-service. It implements
-// usecase.Catalog: for each product sold, inventory asks catalog for the
-// recipe version the sale used, to know which ingredients to deduct.
+// Package catalog holds the clients for catalog-service: Client over REST
+// and GRPCClient over gRPC. Both implement usecase.Catalog: for each product
+// sold, inventory asks catalog for the recipe version the sale used, to know
+// which ingredients to deduct. CATALOG_GRPC_ADDR picks gRPC.
 package catalog
 
 import (
@@ -84,36 +85,38 @@ func (c *Client) Recipe(ctx context.Context, productID uuid.UUID, version int) (
 		return domain.Recipe{}, unexpectedStatus("GET /products/{id}/recipe", status)
 	}
 
-	// Check the answer before trusting it: a wrong recipe would silently
-	// deduct the wrong stock.
-	if err := checkRecipe(body, productID, version); err != nil {
-		return domain.Recipe{}, fmt.Errorf("%w: %w", usecase.ErrCatalogUnavailable, err)
-	}
 	recipe := domain.Recipe{ProductID: body.ProductID, Version: body.Version, Lines: make([]domain.RecipeLine, 0, len(body.Lines))}
 	for _, line := range body.Lines {
 		recipe.Lines = append(recipe.Lines, domain.RecipeLine{IngredientID: line.IngredientID, Quantity: line.Quantity})
 	}
-	return recipe, nil
+	return checkRecipe(recipe, productID, version)
 }
 
-// checkRecipe returns an error when catalog's answer isn't the recipe that
-// was asked for, or isn't one inventory can deduct.
-func checkRecipe(body recipeResponse, productID uuid.UUID, version int) error {
-	switch {
-	case body.ProductID != productID:
-		return fmt.Errorf("asked for product %s, got %s", productID, body.ProductID)
-	case body.Version != version:
-		return fmt.Errorf("asked for recipe version %d of %s, got %d", version, productID, body.Version)
-	case len(body.Lines) == 0:
-		return fmt.Errorf("recipe version %d of %s has no lines", version, productID)
-	}
-	for i, line := range body.Lines {
-		if line.IngredientID == uuid.Nil || line.Quantity < 1 {
-			return fmt.Errorf("recipe version %d of %s: line %d has ingredient %s and quantity %d",
-				version, productID, i, line.IngredientID, line.Quantity)
+// checkRecipe returns the recipe if it's the one that was asked for and one
+// inventory can deduct. Otherwise the error wraps ErrCatalogUnavailable: a
+// wrong recipe would silently deduct the wrong stock, so it's not trusted.
+func checkRecipe(recipe domain.Recipe, productID uuid.UUID, version int) (domain.Recipe, error) {
+	err := func() error {
+		switch {
+		case recipe.ProductID != productID:
+			return fmt.Errorf("asked for product %s, got %s", productID, recipe.ProductID)
+		case recipe.Version != version:
+			return fmt.Errorf("asked for recipe version %d of %s, got %d", version, productID, recipe.Version)
+		case len(recipe.Lines) == 0:
+			return fmt.Errorf("recipe version %d of %s has no lines", version, productID)
 		}
+		for i, line := range recipe.Lines {
+			if line.IngredientID == uuid.Nil || line.Quantity < 1 {
+				return fmt.Errorf("recipe version %d of %s: line %d has ingredient %s and quantity %d",
+					version, productID, i, line.IngredientID, line.Quantity)
+			}
+		}
+		return nil
+	}()
+	if err != nil {
+		return domain.Recipe{}, fmt.Errorf("%w: %w", usecase.ErrCatalogUnavailable, err)
 	}
-	return nil
+	return recipe, nil
 }
 
 // getJSON sends GET baseURL/path...?query as the tenant and returns the

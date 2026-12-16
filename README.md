@@ -45,6 +45,7 @@ Settings come from environment variables. Every one is optional and has a workin
 | `DATABASE_URL`     | `postgres://inventory:inventory@localhost:5435/inventory_db?sslmode=disable` | PostgreSQL connection URL. It holds the password, so it is never logged |
 | `NATS_URL`         | `nats://localhost:4222` | NATS server with JetStream for the `sales.completed` events. Never logged, as it may hold credentials |
 | `CATALOG_URL`      | `http://localhost:8080` | catalog-service's base URL, asked for the recipe of each product sold |
+| `CATALOG_GRPC_ADDR` | empty  | catalog-service's gRPC address, such as `localhost:9080`. When set, recipes come over gRPC instead of `CATALOG_URL` |
 | `CATALOG_TIMEOUT`  | `2s`    | How long one recipe lookup waits for catalog before giving up; the sale is retried later |
 
 [.env.example](.env.example) lists them. For example:
@@ -142,8 +143,10 @@ For each event inventory:
 1. Reads and checks it. A message that can't be read, or breaks the schema's rules (such as a
    quantity of 0), is dropped (`Term`) and logged as an error. It can never succeed.
 2. Skips it if its `eventId` is in `processed_events`: the event was applied before.
-3. Asks catalog for exactly the recipe version of each line
-   (`GET /products/{id}/recipe?version=N`, as the event's tenant), and adds up the ingredients.
+3. Asks catalog for exactly the recipe version of each line, as the event's tenant, and adds up
+   the ingredients. Over gRPC (`sank.catalog.v1.RecipeService/GetRecipe`, with `x-tenant-id`
+   metadata) when `CATALOG_GRPC_ADDR` is set, otherwise over REST
+   (`GET /products/{id}/recipe?version=N`). Both treat answers the same way.
 4. In one transaction, saves the `eventId` in `processed_events`, lowers each ingredient's
    `stock_levels` row and adds a `sale` movement. Then it acknowledges the message.
 
@@ -168,7 +171,7 @@ internal/domain/            stock movements, levels, counts, recipes and sales, 
 internal/usecase/           the operations (count, list, apply a sale) and the interfaces they need
 internal/tenant/            the request's tenant, carried in its context
 internal/adapters/postgres/ connection pool, running migrations, the stock and sale repositories
-internal/adapters/catalog/  REST client that fetches a recipe version from catalog-service
+internal/adapters/catalog/  REST and gRPC clients that fetch a recipe version from catalog-service
 internal/adapters/events/   reads sales.completed messages into domain types
 internal/adapters/nats/     NATS connection and the sales.completed consumer
 internal/web/httpapi/       routes, tenant middleware, REST handlers, health, metrics, server lifecycle

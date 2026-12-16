@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -48,6 +49,10 @@ type Config struct {
 	// CatalogURL is catalog-service's base URL, which inventory asks for the
 	// recipe of each product sold. CATALOG_URL, default DefaultCatalogURL.
 	CatalogURL string
+	// CatalogGRPCAddr is catalog-service's gRPC address, such as
+	// catalog:9080. When set, inventory asks for recipes over gRPC instead of
+	// REST (CatalogURL). CATALOG_GRPC_ADDR, default empty: REST.
+	CatalogGRPCAddr string
 	// CatalogTimeout is how long one recipe lookup waits for catalog before
 	// giving up; the sale is then retried later. CATALOG_TIMEOUT, default 2s.
 	CatalogTimeout time.Duration
@@ -70,6 +75,7 @@ func FromLookup(lookup func(string) (string, bool)) (Config, error) {
 		DatabaseURL:     readSecret(&r, "DATABASE_URL", DefaultDatabaseURL, parseDatabaseURL),
 		NATSURL:         readSecret(&r, "NATS_URL", DefaultNATSURL, parseNATSURL),
 		CatalogURL:      read(&r, "CATALOG_URL", DefaultCatalogURL, parseCatalogURL),
+		CatalogGRPCAddr: read(&r, "CATALOG_GRPC_ADDR", "", parseHostPort),
 		CatalogTimeout:  read(&r, "CATALOG_TIMEOUT", 2*time.Second, parsePositiveDuration),
 	}
 	return cfg, errors.Join(r.errs...)
@@ -155,6 +161,18 @@ func parseNATSURL(raw string) (string, error) {
 		return raw, nil
 	}
 	return "", errors.New("must be a URL such as nats://host:4222")
+}
+
+// parseHostPort accepts a host and a port, such as catalog:9080.
+func parseHostPort(raw string) (string, error) {
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil || host == "" {
+		return "", errors.New("must be a host and port such as catalog:9080")
+	}
+	if _, err := parsePort(port); err != nil {
+		return "", errors.New("must be a host and port such as catalog:9080")
+	}
+	return raw, nil
 }
 
 // parseCatalogURL accepts http:// and https:// URLs with a host, such as

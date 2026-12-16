@@ -35,13 +35,14 @@ func TestDefaultsWhenNothingIsSet(t *testing.T) {
 
 func TestReadsValuesFromEnvironment(t *testing.T) {
 	cfg, err := FromLookup(env(map[string]string{
-		"PORT":             "9090",
-		"LOG_LEVEL":        "DEBUG",
-		"SHUTDOWN_TIMEOUT": "30s",
-		"DATABASE_URL":     "postgresql://app:pw@inventory-db:5432/inventory_db",
-		"NATS_URL":         "nats://nats:4222",
-		"CATALOG_URL":      "http://catalog:8080",
-		"CATALOG_TIMEOUT":  "5s",
+		"PORT":              "9090",
+		"LOG_LEVEL":         "DEBUG",
+		"SHUTDOWN_TIMEOUT":  "30s",
+		"DATABASE_URL":      "postgresql://app:pw@inventory-db:5432/inventory_db",
+		"NATS_URL":          "nats://nats:4222",
+		"CATALOG_URL":       "http://catalog:8080",
+		"CATALOG_GRPC_ADDR": "catalog:9080",
+		"CATALOG_TIMEOUT":   "5s",
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -53,6 +54,7 @@ func TestReadsValuesFromEnvironment(t *testing.T) {
 		DatabaseURL:     "postgresql://app:pw@inventory-db:5432/inventory_db",
 		NATSURL:         "nats://nats:4222",
 		CatalogURL:      "http://catalog:8080",
+		CatalogGRPCAddr: "catalog:9080",
 		CatalogTimeout:  5 * time.Second,
 	}
 	if cfg != want {
@@ -135,6 +137,20 @@ func TestInvalidNATSURLErrorHidesTheCredentials(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "s3cret") {
 			t.Errorf("error %q contains the password", err)
+		}
+	}
+}
+
+func TestCatalogGRPCAddrNeedsAHostAndAPort(t *testing.T) {
+	for _, raw := range []string{"catalog", ":9080", "catalog:port", "catalog:70000", "http://catalog:9080"} {
+		if _, err := FromLookup(env(map[string]string{"CATALOG_GRPC_ADDR": raw})); err == nil {
+			t.Errorf("CATALOG_GRPC_ADDR=%s: expected an error", raw)
+		}
+	}
+	for _, raw := range []string{"catalog:9080", "localhost:9080", "[::1]:9080"} {
+		cfg, err := FromLookup(env(map[string]string{"CATALOG_GRPC_ADDR": raw}))
+		if err != nil || cfg.CatalogGRPCAddr != raw {
+			t.Errorf("CATALOG_GRPC_ADDR=%s: got %q, %v", raw, cfg.CatalogGRPCAddr, err)
 		}
 	}
 }

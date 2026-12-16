@@ -80,9 +80,24 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	stock := usecase.NewStock(postgres.NewStockRepository(pool))
 
-	// Each sale's ingredients come from its recipe in catalog.
-	logger.Info("catalog configured", slog.String("url", cfg.CatalogURL), slog.String("timeout", cfg.CatalogTimeout.String()))
-	catalogClient := catalog.NewClient(cfg.CatalogURL, cfg.CatalogTimeout)
+	// Each sale's ingredients come from its recipe in catalog, over gRPC when
+	// CATALOG_GRPC_ADDR is set, otherwise over REST. The use case doesn't
+	// know which: both clients implement usecase.Catalog.
+	var catalogClient usecase.Catalog
+	if cfg.CatalogGRPCAddr != "" {
+		grpcClient, err := catalog.NewGRPCClient(cfg.CatalogGRPCAddr, cfg.CatalogTimeout)
+		if err != nil {
+			return err
+		}
+		defer grpcClient.Close()
+		catalogClient = grpcClient
+		logger.Info("catalog configured", slog.String("transport", "grpc"),
+			slog.String("address", cfg.CatalogGRPCAddr), slog.String("timeout", cfg.CatalogTimeout.String()))
+	} else {
+		catalogClient = catalog.NewClient(cfg.CatalogURL, cfg.CatalogTimeout)
+		logger.Info("catalog configured", slog.String("transport", "rest"),
+			slog.String("url", cfg.CatalogURL), slog.String("timeout", cfg.CatalogTimeout.String()))
+	}
 	sales := usecase.NewSales(postgres.NewSaleRepository(pool), catalogClient)
 
 	// NATS and catalog aren't readiness checks on purpose: while either is
