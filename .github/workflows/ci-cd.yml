@@ -1,0 +1,84 @@
+# CI/CD for inventory-service. The plan is in platform/docs/deployment.md.
+#
+# Now: a pull request and a push to main run the tests, check the Helm chart
+# against the dev and prod values, and build the Docker image.
+# Later (once the Google Cloud project exists): a push to main also pushes the
+# image, tagged with the commit SHA, and deploys it to dev; a manual run
+# deploys that same image to prod after approval.
+
+name: inventory CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels the PR's older run. Runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SERVICE: inventory            # chart, Helm release and Service name
+  REPO: inventory-service       # image name and environment values file name
+  HELM_VERSION: v4.3.0        # same as on our laptops
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out platform (environment values)
+        uses: actions/checkout@v7
+        with:
+          repository: Sanki-funky/platform
+          path: .platform         # a dot folder, so Go tooling ignores it
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: Tests
+        run: go test -race ./...
+      - uses: azure/setup-helm@v5     # only installs helm; nothing Azure-specific
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Lint and render the chart with the defaults, dev and prod values
+        run: |
+          helm lint helm --strict
+          for env in dev prod; do
+            values=".platform/deploy/environments/$env/$REPO.yaml"
+            echo "::group::$env ($values)"
+            helm lint helm --strict -f "$values"
+            helm template "$SERVICE" helm -f "$values" > /dev/null
+            echo "::endgroup::"
+          done
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image (not pushed yet)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          tags: ${{ env.REPO }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,33 @@
+{{/*
+Smoke test, run by `helm test`. It calls /health/ready through the Service,
+so it checks DNS, the Service and a ready pod together.
+*/}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "inventory.fullname" . }}-test-health
+  labels:
+    {{- include "inventory.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: curl
+      image: curlimages/curl:8.11.1
+      args:
+        - --fail
+        - --silent
+        - --show-error
+        - --retry
+        - "5"
+        - --retry-all-errors
+        - http://{{ include "inventory.fullname" . }}:{{ .Values.port }}/health/ready
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 100   # curl_user in the curl image
+        capabilities:
+          drop: ["ALL"]

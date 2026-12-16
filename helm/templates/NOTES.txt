@@ -1,0 +1,15 @@
+inventory-service is installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Service: {{ include "inventory.fullname" . }}:{{ .Values.port }} (type {{ .Values.service.type }})
+Image:   {{ .Values.image.repository }}:{{ .Values.image.tag }}
+
+Smoke test:
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }} --logs
+
+Reach it from your machine:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "inventory.fullname" . }} {{ .Values.port }}:{{ .Values.port }}
+  curl -i http://localhost:{{ .Values.port }}/health/ready
+
+Roll back:
+  helm -n {{ .Release.Namespace }} history {{ .Release.Name }}
+  helm -n {{ .Release.Namespace }} rollback {{ .Release.Name }} <revision>

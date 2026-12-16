@@ -1,0 +1,35 @@
+# Defaults for inventory-service, safe for a local kind cluster.
+# dev and prod override these with platform/deploy/environments/<env>/inventory-service.yaml,
+# and CI sets image.repository and image.tag (the commit SHA).
+
+nameOverride: ""
+fullnameOverride: ""          # empty → the Service is called "inventory", a stable name peers can use
+
+image:
+  repository: inventory-service # CI: <region>-docker.pkg.dev/<project>/sank/inventory-service
+  tag: dev                    # CI: the commit SHA
+  pullPolicy: IfNotPresent
+
+replicas: 1
+port: 8083
+
+service:
+  type: ClusterIP             # only the gateway is public
+
+# Non-secret settings, rendered into env vars. Keep in sync with README.md and .env.example.
+# PORT is set from .Values.port.
+config:
+  LOG_LEVEL: info
+  SHUTDOWN_TIMEOUT: 10s
+
+# Addresses of things this service calls, rendered into env vars.
+# Example: NATS_URL: "nats://nats:4222"
+peers: {}
+
+# Must be longer than preStopSleepSeconds + SHUTDOWN_TIMEOUT.
+terminationGracePeriodSeconds: 30
+# Gives Kubernetes time to take the pod out of the Service before SIGTERM arrives.
+preStopSleepSeconds: 5
+
+# dev/prod set requests and limits.
+resources: {}

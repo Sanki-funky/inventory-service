@@ -1,0 +1,5 @@
+apiVersion: v2
+name: inventory
+description: Šank inventory-service (stock movements, counts and low-stock thresholds)
+type: application
+version: 0.1.0
