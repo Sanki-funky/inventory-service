@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # Build stage. It runs on the build machine's own architecture and
 # cross-compiles for the target, so building an amd64 image for the cluster
 # on an Apple Silicon Mac doesn't need slow emulation.
