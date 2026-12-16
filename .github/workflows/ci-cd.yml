@@ -30,10 +30,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # A real Postgres for the adapter tests. Same image as the Helm chart.
+    # A real Postgres for the adapter tests. Same image as the Helm chart, from
+    # Google's copy of Docker Hub: Docker Hub limits anonymous downloads per IP,
+    # and GitHub's runners share IPs, so pulls from docker.io fail with 429.
     services:
       postgres:
-        image: postgres:19-alpine
+        image: mirror.gcr.io/library/postgres:19-alpine
         env:
           POSTGRES_USER: inventory
           POSTGRES_PASSWORD: inventory
@@ -91,6 +93,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+        with:
+          # BuildKit's own image, also from the mirror instead of Docker Hub.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - name: Build the image (not pushed yet)
         uses: docker/build-push-action@v7
         with:
