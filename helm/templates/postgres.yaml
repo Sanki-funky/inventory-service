@@ -1,0 +1,116 @@
+{{/*
+inventory's own PostgreSQL: a volume, one pod and a Service called inventory-db.
+Rendered only with postgresql.enabled. `helm uninstall` deletes the volume,
+and with it the data.
+*/}}
+{{- if .Values.postgresql.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "inventory.dbFullname" . }}
+  labels:
+    {{- include "inventory.dbLabels" . | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.postgresql.storage }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "inventory.dbFullname" . }}
+  labels:
+    {{- include "inventory.dbLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Stop the old pod before starting the new one: the volume can be attached
+  # to only one pod, and two Postgres servers must never share a data folder.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "inventory.dbSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "inventory.dbLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # The postgres user in the alpine image. fsGroup lets it write to the volume.
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ .Values.postgresql.image }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: {{ .Values.postgresql.user | quote }}
+            - name: POSTGRES_DB
+              value: {{ .Values.postgresql.database | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "inventory.dbFullname" . }}
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            # The image keeps its data in /var/lib/postgresql/<major version>/docker.
+            - name: data
+              mountPath: /var/lib/postgresql
+            # The only other places Postgres writes to; the rest of the filesystem is read-only.
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgresql.user | quote }}, "-d", {{ .Values.postgresql.database | quote }}]
+            periodSeconds: 5
+          # Generous, so a slow first start (creating the database) isn't killed.
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgresql.user | quote }}, "-d", {{ .Values.postgresql.database | quote }}]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.postgresql.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "inventory.dbFullname" . }}
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "inventory.dbFullname" . }}
+  labels:
+    {{- include "inventory.dbLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "inventory.dbSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+{{- end }}

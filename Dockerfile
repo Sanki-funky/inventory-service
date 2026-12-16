@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1
-
 # Build stage. It runs on the build machine's own architecture and
 # cross-compiles for the target, so building an amd64 image for the cluster
 # on an Apple Silicon Mac doesn't need slow emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+# The Go image comes from mirror.gcr.io, Google's copy of Docker Hub, because
+# Docker Hub limits anonymous downloads and CI runners hit that limit.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27-alpine AS build
 
 WORKDIR /src
 

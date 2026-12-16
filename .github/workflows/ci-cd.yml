@@ -1,7 +1,7 @@
 # CI/CD for inventory-service. The plan is in platform/docs/deployment.md.
 #
-# Now: a pull request and a push to main run the tests, check the Helm chart
-# against the dev and prod values, and build the Docker image.
+# Now: a pull request and a push to main run the tests (with a real Postgres),
+# check the Helm chart against the dev and prod values, and build the Docker image.
 # Later (once the Google Cloud project exists): a push to main also pushes the
 # image, tagged with the commit SHA, and deploys it to dev; a manual run
 # deploys that same image to prod after approval.
@@ -30,6 +30,24 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A real Postgres for the adapter tests. Same image as the Helm chart, from
+    # Google's copy of Docker Hub: Docker Hub limits anonymous downloads per IP,
+    # and GitHub's runners share IPs, so pulls from docker.io fail with 429.
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:19-alpine
+        env:
+          POSTGRES_USER: inventory
+          POSTGRES_PASSWORD: inventory
+          POSTGRES_DB: inventory_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U inventory -d inventory_db"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgres://inventory:inventory@localhost:5432/inventory_db?sslmode=disable
     steps:
       - uses: actions/checkout@v7
       - name: Check out platform (environment values)
@@ -58,6 +76,8 @@ jobs:
       - name: Lint and render the chart with the defaults, dev and prod values
         run: |
           helm lint helm --strict
+          # The setup for a database outside the cluster (Cloud SQL later) must render too.
+          helm template "$SERVICE" helm --set postgresql.enabled=false --set database.existingSecret=example > /dev/null
           for env in dev prod; do
             values=".platform/deploy/environments/$env/$REPO.yaml"
             echo "::group::$env ($values)"
@@ -73,6 +93,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+        with:
+          # BuildKit's own image, also from the mirror instead of Docker Hub.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - name: Build the image (not pushed yet)
         uses: docker/build-push-action@v7
         with:
