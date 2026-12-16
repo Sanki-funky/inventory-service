@@ -33,6 +33,50 @@ error, and turns `200` as soon as the database is back.
 NATS and catalog aren't readiness checks on purpose: while either is down, `GET /stock` still works,
 and sales wait in the JetStream stream until inventory can apply them.
 
+## Docker
+
+```sh
+docker build -t inventory-service .
+docker run --rm -p 8083:8083 inventory-service
+```
+
+The image is built for your machine's architecture. The cluster runs on
+`linux/amd64`, so build for that when the image is going there:
+
+```sh
+docker build --platform linux/amd64 -t inventory-service .
+```
+
+The final image is based on distroless and contains only the binary. It has
+no shell, so use `kubectl logs` or `docker logs` instead of exec-ing into it.
+
+## Kubernetes
+
+The Helm chart is in [helm/](helm/). Its defaults in `values.yaml` work on a local
+[kind](https://kind.sigs.k8s.io/) cluster. In the cloud, the dev and prod settings come from
+`platform/deploy/environments/<env>/inventory-service.yaml`, and CI sets the image. See the platform
+[deployment guide](https://github.com/Sanki-funky/platform/blob/main/docs/deployment.md).
+
+To try it locally, run this in the workspace folder (the one that contains `inventory-service/`):
+
+```sh
+kind create cluster --name sank
+docker build -t inventory-service:dev inventory-service
+kind load docker-image inventory-service:dev --name sank
+helm upgrade --install inventory inventory-service/helm -n sank --create-namespace --wait
+helm test inventory -n sank --logs
+kubectl -n sank port-forward svc/inventory 8083:8083
+```
+
+After changing the code, rebuild and load the image again, then restart the pods with
+`kubectl -n sank rollout restart deploy/inventory`. The tag stays `dev`, so Helm alone doesn't see a change.
+Remove the cluster with `kind delete cluster --name sank`.
+
+The Service is called `inventory`, so other services in the same namespace reach it at
+`http://inventory:8083`. On shutdown the pod first waits `preStopSleepSeconds` (5 s) so Kubernetes
+can stop routing to it, then gets SIGTERM and finishes in-flight requests within `SHUTDOWN_TIMEOUT`.
+`terminationGracePeriodSeconds` (30 s) must stay longer than both together.
+
 ## Configuration
 
 Settings come from environment variables. Every one is optional and has a working default, so the service starts with none set. An invalid value stops the service at startup with an error naming the variable.
@@ -54,7 +98,7 @@ Settings come from environment variables. Every one is optional and has a workin
 PORT=9090 LOG_LEVEL=debug go run ./cmd/api
 ```
 
-To add a setting, add a field to `Config` in [internal/config/config.go](internal/config/config.go) and one `read(...)` line in `FromLookup` (`readSecret(...)` if the value contains a password, so errors don't print it), then document it here and in `.env.example`.
+To add a setting, add a field to `Config` in [internal/config/config.go](internal/config/config.go) and one `read(...)` line in `FromLookup` (`readSecret(...)` if the value contains a password, so errors don't print it), then document it here and in `.env.example`. If it needs a value in Kubernetes, add it under `config:` in [helm/values.yaml](helm/values.yaml) too.
 
 ## Logs
 
@@ -177,6 +221,7 @@ internal/adapters/nats/     NATS connection and the sales.completed consumer
 internal/web/httpapi/       routes, tenant middleware, REST handlers, health, metrics, server lifecycle
 migrations/                 SQL migrations, embedded in the binary (see its README)
 api/                        contracts: openapi.yaml for REST
+helm/                       Helm chart: Deployment, Service, smoke test (helm test)
 ```
 
 Dependencies point inward, as described in the platform [development guide](https://github.com/Sanki-funky/platform/blob/main/docs/development.md).
@@ -196,3 +241,20 @@ TEST_DATABASE_URL=postgres://inventory:inventory@localhost:5435/inventory_db?ssl
 
 Each test creates its own empty database on that server and drops it at the end, so the data in
 `inventory_db` is never touched.
+
+## CI
+
+[.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml) runs on every pull request and on every push to `main`:
+
+- **test:** `gofmt`, `go vet` and `go test -race`. It also lints and renders the Helm chart with its defaults and with the dev and prod values from the platform repo (`platform/deploy/environments/<env>/inventory-service.yaml`).
+- **build:** builds the Docker image. It isn't pushed anywhere yet.
+
+Run the same checks locally before pushing, from the workspace folder:
+
+```sh
+cd inventory-service
+test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+helm lint helm --strict -f ../platform/deploy/environments/dev/inventory-service.yaml
+```
+
+Dependabot ([.github/dependabot.yml](.github/dependabot.yml)) opens weekly PRs that update the actions, Go modules and Docker base images.

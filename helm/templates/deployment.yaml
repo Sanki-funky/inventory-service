@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "inventory.fullname" . }}
+  labels:
+    {{- include "inventory.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "inventory.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "inventory.labels" . | nindent 8 }}
+    spec:
+      # Shutdown on a rollout: the preStop sleep runs while the pod is removed
+      # from the Service, then SIGTERM starts our graceful shutdown (readiness
+      # fails, in-flight requests get SHUTDOWN_TIMEOUT to finish).
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      automountServiceAccountToken: false   # the service never calls the Kubernetes API
+      securityContext:
+        runAsNonRoot: true
+        # The distroless "nonroot" user. Kubernetes needs the numeric ID to
+        # verify runAsNonRoot, because the image only names the user.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ include "inventory.name" . }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+          env:
+            - name: PORT
+              value: {{ .Values.port | quote }}
+            {{- range $name, $value := merge (dict) .Values.config .Values.peers }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          # Liveness never checks dependencies: restarting the pod wouldn't fix a database outage.
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness fails while a dependency check fails or while shutting down.
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              # Built-in sleep action: the distroless image has no shell to run `sleep`.
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
