@@ -27,6 +27,25 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      # Applies the database migrations before the API starts. It waits up to a
+      # minute for the database. If it fails, the pod doesn't start, and the old
+      # pods keep serving.
+      initContainers:
+        - name: migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          env:
+            {{- include "inventory.env" . | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       containers:
         - name: {{ include "inventory.name" . }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -35,12 +54,7 @@ spec:
             - name: http
               containerPort: {{ .Values.port }}
           env:
-            - name: PORT
-              value: {{ .Values.port | quote }}
-            {{- range $name, $value := merge (dict) .Values.config .Values.peers }}
-            - name: {{ $name }}
-              value: {{ $value | quote }}
-            {{- end }}
+            {{- include "inventory.env" . | nindent 12 }}
           # Liveness never checks dependencies: restarting the pod wouldn't fix a database outage.
           livenessProbe:
             httpGet:

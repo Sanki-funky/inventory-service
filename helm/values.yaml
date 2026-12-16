@@ -22,9 +22,16 @@ config:
   LOG_LEVEL: info
   SHUTDOWN_TIMEOUT: 10s
 
-# Addresses of things this service calls, rendered into env vars.
-# Example: NATS_URL: "nats://nats:4222"
-peers: {}
+# Addresses of things this service calls, rendered into env vars. They use the
+# stable Service names in the same namespace.
+peers:
+  # NATS with JetStream, for the sales.completed events. Until NATS is installed
+  # the service still runs: it keeps retrying in the background, and only the
+  # stock deduction for sales waits.
+  NATS_URL: "nats://nats:4222"
+  # catalog-service, asked for the recipe of each product sold. Over REST for
+  # now; set CATALOG_GRPC_ADDR: "catalog:9080" once catalog's chart exposes gRPC.
+  CATALOG_URL: "http://catalog:8080"
 
 # Must be longer than preStopSleepSeconds + SHUTDOWN_TIMEOUT.
 terminationGracePeriodSeconds: 30
@@ -33,3 +40,22 @@ preStopSleepSeconds: 5
 
 # dev/prod set requests and limits.
 resources: {}
+
+# This service's own PostgreSQL, running in the cluster (kind, dev, and prod for now).
+# Only inventory's pods can use it: other services never read inventory's tables.
+postgresql:
+  enabled: true
+  image: postgres:19-alpine
+  storage: 1Gi
+  user: inventory
+  database: inventory_db
+  # Empty: the chart picks a random password on the first install and keeps it on
+  # upgrades. If you set one, use only letters and digits (it goes into a URL).
+  # Postgres only reads it when it creates the database, so don't change it later.
+  password: ""
+  resources: {}
+
+# For a database outside the chart (such as Cloud SQL later): set postgresql.enabled
+# to false, create a Secret with a DATABASE_URL key by hand, and name it here.
+database:
+  existingSecret: ""

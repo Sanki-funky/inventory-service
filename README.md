@@ -40,6 +40,17 @@ docker build -t inventory-service .
 docker run --rm -p 8083:8083 inventory-service
 ```
 
+Inside the container, `localhost` is the container itself. To reach the database container from
+[Running](#running), put both on one Docker network and use the database container's name as the host:
+
+```sh
+docker network create sank-local
+docker network connect sank-local inventory-db
+docker run --rm -p 8083:8083 --network sank-local \
+  -e DATABASE_URL='postgres://inventory:inventory@inventory-db:5432/inventory_db?sslmode=disable' \
+  inventory-service
+```
+
 The image is built for your machine's architecture. The cluster runs on
 `linux/amd64`, so build for that when the image is going there:
 
@@ -63,6 +74,7 @@ To try it locally, run this in the workspace folder (the one that contains `inve
 kind create cluster --name sank
 docker build -t inventory-service:dev inventory-service
 kind load docker-image inventory-service:dev --name sank
+kind load docker-image postgres:19-alpine --name sank   # optional: saves pulling it inside kind
 helm upgrade --install inventory inventory-service/helm -n sank --create-namespace --wait
 helm test inventory -n sank --logs
 kubectl -n sank port-forward svc/inventory 8083:8083
@@ -76,6 +88,32 @@ The Service is called `inventory`, so other services in the same namespace reach
 `http://inventory:8083`. On shutdown the pod first waits `preStopSleepSeconds` (5 s) so Kubernetes
 can stop routing to it, then gets SIGTERM and finishes in-flight requests within `SHUTDOWN_TIMEOUT`.
 `terminationGracePeriodSeconds` (30 s) must stay longer than both together.
+
+The chart points inventory at `nats://nats:4222` and `http://catalog:8080` (`peers:` in
+[helm/values.yaml](helm/values.yaml)). Without NATS in the namespace, the service still starts and
+serves `GET /stock`; it keeps trying to connect, and sales are deducted once NATS is there.
+
+### Database
+
+The chart runs inventory's own Postgres next to it: a Deployment and a Service called `inventory-db`,
+with a 1 GiB volume. The `inventory-db` Secret holds the password and the `DATABASE_URL` built from it.
+The chart picks a random password on the first install and keeps it on upgrades, so no password is
+in git.
+
+Before the API starts, each pod runs `inventory-service migrate` as an initContainer called `migrate`.
+It waits up to a minute for the database, applies the new migrations from [migrations/](migrations/)
+and exits. When several pods start at once, a Postgres lock makes them take turns. If a migration
+fails, the new pods don't start and the old ones keep serving.
+
+```sh
+kubectl -n sank logs deploy/inventory -c migrate                                  # what migrate did
+kubectl -n sank exec -it deploy/inventory-db -- psql -U inventory -d inventory_db     # look at the data
+```
+
+`helm uninstall` deletes the volume, and with it the data.
+
+To use a database outside the cluster (such as Cloud SQL later), set `postgresql.enabled: false`,
+create a Secret with a `DATABASE_URL` key by hand, and set `database.existingSecret` to its name.
 
 ## Configuration
 
@@ -246,14 +284,14 @@ Each test creates its own empty database on that server and drops it at the end,
 
 [.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml) runs on every pull request and on every push to `main`:
 
-- **test:** `gofmt`, `go vet` and `go test -race`. It also lints and renders the Helm chart with its defaults and with the dev and prod values from the platform repo (`platform/deploy/environments/<env>/inventory-service.yaml`).
+- **test:** `gofmt`, `go vet` and `go test -race`, with a Postgres service container for the database tests. It also lints and renders the Helm chart with its defaults and with the dev and prod values from the platform repo (`platform/deploy/environments/<env>/inventory-service.yaml`).
 - **build:** builds the Docker image. It isn't pushed anywhere yet.
 
 Run the same checks locally before pushing, from the workspace folder:
 
 ```sh
 cd inventory-service
-test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+test -z "$(gofmt -l .)" && go vet ./... && TEST_DATABASE_URL=postgres://inventory:inventory@localhost:5435/inventory_db?sslmode=disable go test -race ./...
 helm lint helm --strict -f ../platform/deploy/environments/dev/inventory-service.yaml
 ```
 

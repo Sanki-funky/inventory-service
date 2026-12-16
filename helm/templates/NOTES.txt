@@ -3,6 +3,14 @@ inventory-service is installed as release "{{ .Release.Name }}" in namespace "{{
 Service: {{ include "inventory.fullname" . }}:{{ .Values.port }} (type {{ .Values.service.type }})
 Image:   {{ .Values.image.repository }}:{{ .Values.image.tag }}
 
+{{- if .Values.postgresql.enabled }}
+Database: {{ include "inventory.dbFullname" . }}:5432, its own Postgres in this namespace.
+  Open psql: kubectl -n {{ .Release.Namespace }} exec -it deploy/{{ include "inventory.dbFullname" . }} -- psql -U {{ .Values.postgresql.user }} -d {{ .Values.postgresql.database }}
+{{- else }}
+Database: from the Secret "{{ .Values.database.existingSecret }}".
+{{- end }}
+Migrations: kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "inventory.fullname" . }} -c migrate
+
 Smoke test:
   helm test {{ .Release.Name }} -n {{ .Release.Namespace }} --logs
 
