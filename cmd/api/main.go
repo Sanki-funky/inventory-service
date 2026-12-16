@@ -12,8 +12,11 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
+	"github.com/Sanki-funky/inventory-service/internal/adapters/catalog"
+	natsadapter "github.com/Sanki-funky/inventory-service/internal/adapters/nats"
 	"github.com/Sanki-funky/inventory-service/internal/adapters/postgres"
 	"github.com/Sanki-funky/inventory-service/internal/config"
 	"github.com/Sanki-funky/inventory-service/internal/usecase"
@@ -63,8 +66,9 @@ func newLogger(level slog.Level) *slog.Logger {
 	return slog.New(handler).With(slog.String("service", serviceName))
 }
 
-// serve wires the service together and serves HTTP. Each dependency is
-// created here, and its health is added to the readiness checks.
+// serve wires the service together, consumes sales events and serves HTTP.
+// Each dependency is created here, and its health is added to the readiness
+// checks.
 func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	pool, err := postgres.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -76,6 +80,24 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	stock := usecase.NewStock(postgres.NewStockRepository(pool))
 
+	// Each sale's ingredients come from its recipe in catalog.
+	logger.Info("catalog configured", slog.String("url", cfg.CatalogURL), slog.String("timeout", cfg.CatalogTimeout.String()))
+	catalogClient := catalog.NewClient(cfg.CatalogURL, cfg.CatalogTimeout)
+	sales := usecase.NewSales(postgres.NewSaleRepository(pool), catalogClient)
+
+	// NATS and catalog aren't readiness checks on purpose: while either is
+	// down, GET /stock still works, and sales wait in the stream until the
+	// consumer can apply them.
+	nc, err := natsadapter.Connect(cfg.NATSURL, logger)
+	if err != nil {
+		return fmt.Errorf("nats: %w", err)
+	}
+	defer nc.Close()
+	consumer, err := natsadapter.NewSalesConsumer(nc, sales, logger)
+	if err != nil {
+		return err
+	}
+
 	readiness := httpapi.NewReadiness(httpapi.Check{Name: "database", Run: pool.Ping})
 	metrics := httpapi.NewMetrics()
 	router := httpapi.NewRouter(logger, readiness, metrics, stock)
@@ -85,5 +107,16 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+
+	// The consumer runs next to the HTTP server and stops after it, before
+	// the NATS connection and the database pool close.
+	consumerCtx, stopConsumer := context.WithCancel(ctx)
+	var consumerDone sync.WaitGroup
+	consumerDone.Go(func() { consumer.Run(consumerCtx) })
+	defer func() {
+		stopConsumer()
+		consumerDone.Wait()
+	}()
+
 	return httpapi.Serve(ctx, server, listener, readiness, cfg.ShutdownTimeout, logger)
 }

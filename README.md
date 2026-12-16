@@ -4,15 +4,21 @@
 
 ## Running
 
-The service needs PostgreSQL. Start one in Docker, then apply the migrations and run the service:
+The service needs PostgreSQL and NATS with JetStream. Start them in Docker, then apply the
+migrations and run the service:
 
 ```sh
 docker run -d --name inventory-db -p 5435:5432 \
   -e POSTGRES_USER=inventory -e POSTGRES_PASSWORD=inventory -e POSTGRES_DB=inventory_db \
   postgres:19-alpine
+docker run -d --name sank-nats -p 4222:4222 nats:2-alpine -js
 go run ./cmd/api migrate
 go run ./cmd/api
 ```
+
+If sales-service's README already started a NATS container (`sales-nats`), use that one instead:
+both services must use the same NATS server. To deduct sales, catalog-service must run too
+(`CATALOG_URL`).
 
 The container uses port `5435` on your machine, so it doesn't clash with a Postgres you may have
 installed (`5432`) or with the catalog (`5433`) and sales (`5434`) containers. The default
@@ -24,6 +30,9 @@ The server listens on port `8083` and logs JSON to stdout. Stop it with Ctrl+C: 
 It also starts while the database is down: `/health/ready` then answers `503` with the database
 error, and turns `200` as soon as the database is back.
 
+NATS and catalog aren't readiness checks on purpose: while either is down, `GET /stock` still works,
+and sales wait in the JetStream stream until inventory can apply them.
+
 ## Configuration
 
 Settings come from environment variables. Every one is optional and has a working default, so the service starts with none set. An invalid value stops the service at startup with an error naming the variable.
@@ -34,6 +43,9 @@ Settings come from environment variables. Every one is optional and has a workin
 | `LOG_LEVEL`        | `info`  | Minimum log level: `debug`, `info`, `warn` or `error`   |
 | `SHUTDOWN_TIMEOUT` | `10s`   | How long in-flight requests get to finish after SIGTERM |
 | `DATABASE_URL`     | `postgres://inventory:inventory@localhost:5435/inventory_db?sslmode=disable` | PostgreSQL connection URL. It holds the password, so it is never logged |
+| `NATS_URL`         | `nats://localhost:4222` | NATS server with JetStream for the `sales.completed` events. Never logged, as it may hold credentials |
+| `CATALOG_URL`      | `http://localhost:8080` | catalog-service's base URL, asked for the recipe of each product sold |
+| `CATALOG_TIMEOUT`  | `2s`    | How long one recipe lookup waits for catalog before giving up; the sale is retried later |
 
 [.env.example](.env.example) lists them. For example:
 
@@ -114,8 +126,36 @@ curl "http://localhost:8083/stock?locationId=$LOCATION" -H "X-Tenant-ID: $TENANT
 - `stock_levels` is the current stock, one row per ingredient and location. Every movement updates
   its row in the same transaction, so it always equals the sum of the movements, and reading the
   stock doesn't have to add up the history.
-- `processed_events` will record the events inventory has applied, so a `sales.completed` event
+- `processed_events` records the events inventory has applied, so a `sales.completed` event
   delivered twice is deducted once.
+
+## Events
+
+Inventory consumes [`sales.completed`](https://github.com/Sanki-funky/sales-service/blob/main/api/events/README.md)
+from sales-service, schema version 1, on the JetStream stream `SALES` with the durable consumer
+`inventory`. If sales hasn't created the stream yet, inventory creates it with the same settings.
+JetStream remembers which events inventory acknowledged, so after a restart or an outage it picks
+up where it left off.
+
+For each event inventory:
+
+1. Reads and checks it. A message that can't be read, or breaks the schema's rules (such as a
+   quantity of 0), is dropped (`Term`) and logged as an error. It can never succeed.
+2. Skips it if its `eventId` is in `processed_events`: the event was applied before.
+3. Asks catalog for exactly the recipe version of each line
+   (`GET /products/{id}/recipe?version=N`, as the event's tenant), and adds up the ingredients.
+4. In one transaction, saves the `eventId` in `processed_events`, lowers each ingredient's
+   `stock_levels` row and adds a `sale` movement. Then it acknowledges the message.
+
+If catalog or the database is unavailable, the message is redelivered later (`NakWithDelay`), after
+2 s, then 4 s, 8 s and so on, up to a minute. If catalog doesn't have the recipe version (404), the
+sale is dropped and logged: versions never change, so asking again won't help.
+
+Stock can go below zero: the till keeps selling even when a count was off or no count was made.
+
+To try it with sales-service and catalog-service running, sell two cappuccinos (recipe version 1:
+18 g coffee, 150 ml milk) and look at the stock: coffee goes down by 36 and milk by 300. Stop
+inventory before the sale and start it again afterwards: the stock still goes down, once.
 
 The migrations use `uuidv7()` and `RETURNING old.*`, so they need PostgreSQL 18 or newer.
 
@@ -124,16 +164,19 @@ The migrations use `uuidv7()` and `RETURNING old.*`, so they need PostgreSQL 18 
 ```text
 cmd/api/                    main: config, logger, wiring, signal handling, the migrate command
 internal/config/            environment variables -> Config
-internal/domain/            stock movements, levels and counts, with their rules
-internal/usecase/           the operations (count, list) and the interfaces they need
+internal/domain/            stock movements, levels, counts, recipes and sales, with their rules
+internal/usecase/           the operations (count, list, apply a sale) and the interfaces they need
 internal/tenant/            the request's tenant, carried in its context
-internal/adapters/postgres/ connection pool, running migrations, the stock repository
+internal/adapters/postgres/ connection pool, running migrations, the stock and sale repositories
+internal/adapters/catalog/  REST client that fetches a recipe version from catalog-service
+internal/adapters/events/   reads sales.completed messages into domain types
+internal/adapters/nats/     NATS connection and the sales.completed consumer
 internal/web/httpapi/       routes, tenant middleware, REST handlers, health, metrics, server lifecycle
 migrations/                 SQL migrations, embedded in the binary (see its README)
 api/                        contracts: openapi.yaml for REST
 ```
 
-Dependencies point inward, as described in the platform [development guide](https://github.com/Sanki-funky/platform/blob/main/docs/development.md). The NATS consumer will go in `internal/adapters/nats` and the catalog client in `internal/adapters/catalog`.
+Dependencies point inward, as described in the platform [development guide](https://github.com/Sanki-funky/platform/blob/main/docs/development.md).
 
 ## Tests
 
