@@ -1,5 +1,8 @@
-// Command api starts inventory-service: it reads the configuration, sets up
-// JSON logging and serves HTTP until it receives SIGINT or SIGTERM.
+// Command api is the inventory-service binary. It reads the configuration and
+// sets up JSON logging, then:
+//
+//	inventory-service          serves HTTP until it receives SIGINT or SIGTERM
+//	inventory-service migrate  applies the database migrations and exits
 package main
 
 import (
@@ -11,8 +14,11 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/Sanki-funky/inventory-service/internal/adapters/postgres"
 	"github.com/Sanki-funky/inventory-service/internal/config"
+	"github.com/Sanki-funky/inventory-service/internal/usecase"
 	"github.com/Sanki-funky/inventory-service/internal/web/httpapi"
+	"github.com/Sanki-funky/inventory-service/migrations"
 )
 
 const serviceName = "inventory-service"
@@ -28,10 +34,27 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// After the first signal, restore default signal handling, so a second
+	// Ctrl+C or SIGTERM stops the process immediately instead of waiting for
+	// the graceful shutdown.
+	context.AfterFunc(ctx, stop)
 
-	if err := run(ctx, cfg, logger); err != nil {
+	if err := run(ctx, os.Args[1:], cfg, logger); err != nil {
 		logger.Error("service stopped with an error", slog.Any("error", err))
 		os.Exit(1)
+	}
+}
+
+// run picks what the binary does from its arguments.
+func run(ctx context.Context, args []string, cfg config.Config, logger *slog.Logger) error {
+	switch {
+	case len(args) == 0:
+		return serve(ctx, cfg, logger)
+	case len(args) == 1 && args[0] == "migrate":
+		// Kubernetes runs this as an initContainer before the API starts.
+		return postgres.Migrate(ctx, cfg.DatabaseURL, migrations.FS, logger)
+	default:
+		return fmt.Errorf("unknown arguments %q: run with no arguments to serve the API, or with \"migrate\"", args)
 	}
 }
 
@@ -40,12 +63,23 @@ func newLogger(level slog.Level) *slog.Logger {
 	return slog.New(handler).With(slog.String("service", serviceName))
 }
 
-// run wires the service together. Dependencies such as the database will be
-// created here and their health added to the readiness checks.
-func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
-	readiness := httpapi.NewReadiness()
+// serve wires the service together and serves HTTP. Each dependency is
+// created here, and its health is added to the readiness checks.
+func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	pool, err := postgres.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	db := pool.Config().ConnConfig
+	logger.Info("database configured", slog.String("host", db.Host), slog.String("database", db.Database))
+
+	stock := usecase.NewStock(postgres.NewStockRepository(pool))
+
+	readiness := httpapi.NewReadiness(httpapi.Check{Name: "database", Run: pool.Ping})
 	metrics := httpapi.NewMetrics()
-	server := httpapi.NewServer(httpapi.NewRouter(logger, readiness, metrics), logger)
+	router := httpapi.NewRouter(logger, readiness, metrics, stock)
+	server := httpapi.NewServer(router, logger)
 
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
 	if err != nil {

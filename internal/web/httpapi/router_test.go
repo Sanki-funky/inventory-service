@@ -11,11 +11,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Sanki-funky/inventory-service/internal/usecase"
 )
 
 type testAPI struct {
 	handler   http.Handler
 	readiness *Readiness
+	repo      *memoryRepo
 	logs      *bytes.Buffer
 }
 
@@ -23,7 +26,9 @@ func newTestAPI(checks ...Check) testAPI {
 	logs := &bytes.Buffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	readiness := NewReadiness(checks...)
-	return testAPI{NewRouter(logger, readiness, NewMetrics()), readiness, logs}
+	repo := newMemoryRepo()
+	router := NewRouter(logger, readiness, NewMetrics(), usecase.NewStock(repo))
+	return testAPI{router, readiness, repo, logs}
 }
 
 func (api testAPI) do(method, path string) *httptest.ResponseRecorder {

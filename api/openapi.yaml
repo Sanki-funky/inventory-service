@@ -1,0 +1,271 @@
+openapi: 3.1.0
+info:
+  title: Šank inventory-service API
+  version: 0.1.0
+  description: |
+    The stock of each ingredient at each location of one tenant (a customer
+    company), and the counts that set it.
+
+    Quantities are whole numbers in the ingredient's unit (g, ml or pcs), the
+    same as in catalog-service's recipes. Inventory only stores ingredient ids;
+    their names and units come from catalog-service's `GET /ingredients`.
+
+    Every API request needs the `X-Tenant-ID` header until login with Keycloak
+    is in place; then the tenant will come from the access token instead.
+    Errors use the problem details format (RFC 9457).
+
+servers:
+  - url: http://localhost:8083
+    description: Local (go run, or kubectl port-forward)
+
+# No login yet: the tenant comes from the X-Tenant-ID header. Keycloak will
+# add a bearer token security scheme here.
+security: []
+
+tags:
+  - name: stock
+    description: How much of each ingredient a location has.
+
+paths:
+  /stock:
+    parameters:
+      - $ref: "#/components/parameters/TenantID"
+    get:
+      operationId: listStock
+      tags: [stock]
+      summary: List the stock at a location
+      description: |
+        Every ingredient the location has a stock level for, sorted by
+        ingredient id. An ingredient gets a stock level with its first count.
+        Sales lower it, and it can go below zero when a count was off.
+      parameters:
+        - name: locationId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: 0193f3c2-5555-7000-8000-000000000001
+      responses:
+        "200":
+          description: The stock.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockList"
+              example:
+                locationId: 0193f3c2-5555-7000-8000-000000000001
+                items:
+                  - ingredientId: 0193f3c2-2222-7000-8000-000000000001
+                    quantity: 964
+                    updatedAt: "2026-12-16T10:30:00Z"
+                  - ingredientId: 0193f3c2-2222-7000-8000-000000000002
+                    quantity: 1700
+                    updatedAt: "2026-12-16T10:30:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /stock/counts:
+    parameters:
+      - $ref: "#/components/parameters/TenantID"
+    post:
+      operationId: recordCount
+      tags: [stock]
+      summary: Record a stock count
+      description: |
+        Sets the stock of each listed ingredient at the location to the counted
+        quantity. Ingredients that aren't listed keep their stock. The first
+        count of an ingredient is its opening stock.
+
+        The difference from the stock inventory expected is saved as a
+        movement in the stock's history and returned, so a negative difference
+        shows what went missing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewCount"
+            example:
+              locationId: 0193f3c2-5555-7000-8000-000000000001
+              lines:
+                - ingredientId: 0193f3c2-2222-7000-8000-000000000001
+                  quantity: 1000
+                - ingredientId: 0193f3c2-2222-7000-8000-000000000002
+                  quantity: 2000
+      responses:
+        "201":
+          description: The count is recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Count"
+              example:
+                locationId: 0193f3c2-5555-7000-8000-000000000001
+                countedAt: "2026-12-16T09:00:00.123456Z"
+                lines:
+                  - ingredientId: 0193f3c2-2222-7000-8000-000000000001
+                    quantity: 1000
+                    difference: 1000
+                  - ingredientId: 0193f3c2-2222-7000-8000-000000000002
+                    quantity: 2000
+                    difference: 2000
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          description: The JSON is well-formed, but a value breaks a rule.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                title: Unprocessable Entity
+                status: 422
+                detail: "lines[0].quantity: must not be negative"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  parameters:
+    TenantID:
+      name: X-Tenant-ID
+      in: header
+      required: true
+      description: |
+        The tenant (customer company) the request acts for, as a UUID in its
+        usual 36-character form. Temporary: replaced by the access token once
+        Keycloak is in place.
+      schema:
+        type: string
+        format: uuid
+      example: 0193f3c2-1111-7000-8000-00000000000a
+
+  schemas:
+    Quantity:
+      type: integer
+      format: int64
+      description: A whole number in the ingredient's unit (g, ml or pcs).
+
+    StockLevel:
+      type: object
+      required: [ingredientId, quantity, updatedAt]
+      properties:
+        ingredientId:
+          type: string
+          format: uuid
+          description: The ingredient's id in catalog-service.
+        quantity:
+          $ref: "#/components/schemas/Quantity"
+        updatedAt:
+          type: string
+          format: date-time
+          description: When the stock of this ingredient last changed.
+
+    StockList:
+      type: object
+      required: [locationId, items]
+      properties:
+        locationId:
+          type: string
+          format: uuid
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/StockLevel"
+
+    NewCount:
+      type: object
+      additionalProperties: false
+      required: [locationId, lines]
+      properties:
+        locationId:
+          type: string
+          format: uuid
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: Each ingredient at most once.
+          items:
+            type: object
+            additionalProperties: false
+            required: [ingredientId, quantity]
+            properties:
+              ingredientId:
+                type: string
+                format: uuid
+              quantity:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 1000000000
+
+    Count:
+      type: object
+      required: [locationId, countedAt, lines]
+      properties:
+        locationId:
+          type: string
+          format: uuid
+        countedAt:
+          type: string
+          format: date-time
+        lines:
+          type: array
+          description: One line per counted ingredient, in the order of the request.
+          items:
+            type: object
+            required: [ingredientId, quantity, difference]
+            properties:
+              ingredientId:
+                type: string
+                format: uuid
+              quantity:
+                $ref: "#/components/schemas/Quantity"
+              difference:
+                type: integer
+                format: int64
+                description: |
+                  The counted quantity minus the stock inventory expected.
+                  Negative means something went missing. For the first count,
+                  the whole quantity.
+
+    Problem:
+      type: object
+      description: An error, in the problem details format (RFC 9457).
+      required: [title, status, detail]
+      properties:
+        title:
+          type: string
+          description: The HTTP status text.
+        status:
+          type: integer
+        detail:
+          type: string
+          description: What went wrong, readable by a person.
+
+  responses:
+    BadRequest:
+      description: |
+        The X-Tenant-ID header or the locationId parameter is missing or
+        invalid, or the body isn't valid JSON of the right shape.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            title: Bad Request
+            status: 400
+            detail: the X-Tenant-ID header is required
+    InternalError:
+      description: Something failed on our side. The details are in the service log.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            title: Internal Server Error
+            status: 500
+            detail: something went wrong; try again later
