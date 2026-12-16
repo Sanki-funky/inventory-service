@@ -1,3 +1,5 @@
+github.com/Sanki-funky/catalog-service v0.0.0-20261216200419-f0c8a6ac344c h1:+tfv06UOOgW07raUe44pZuCcQzaNK8U5qC+SIGHs3CQ=
+github.com/Sanki-funky/catalog-service v0.0.0-20261216200419-f0c8a6ac344c/go.mod h1:oPYqM4x66ZTxWSfbH6UFEYPeqkLg7RQmpDf7WEUKr18=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
