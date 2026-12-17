@@ -1,10 +1,14 @@
 # CI/CD for inventory-service. The plan is in platform/docs/deployment.md.
 #
-# Now: a pull request and a push to main run the tests (with a real Postgres),
-# check the Helm chart against the dev and prod values, and build the Docker image.
-# Later (once the Google Cloud project exists): a push to main also pushes the
-# image, tagged with the commit SHA, and deploys it to dev; a manual run
-# deploys that same image to prod after approval.
+# Pull request: tests, a Helm chart check against the dev and prod values, and an
+# image build that isn't pushed. Nothing is deployed.
+# Push to main (a merged PR): the same, then the image is pushed to Artifact
+# Registry, tagged with the commit SHA, and deployed to namespace dev.
+# Manual run: deploys an image that dev already ran to namespace prod, after the
+# other teammate approves.
+#
+# Needs no secrets: GitHub logs in to Google Cloud with OIDC (Workload Identity
+# Federation), and the IDs come from organization variables (vars.*).
 
 name: inventory CI/CD
 
@@ -12,18 +16,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Commit SHA to deploy to prod (empty = the commit this run is on)"
+        required: false
 
 permissions:
   contents: read
 
 # A new push to a PR cancels the PR's older run. Runs on main always finish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   SERVICE: inventory            # chart, Helm release and Service name
   REPO: inventory-service       # image name and environment values file name
+  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/sank/inventory-service   # where the image is pushed
   HELM_VERSION: v4.3.0        # same as on our laptops
 
 jobs:
@@ -88,20 +98,139 @@ jobs:
 
   build:
     needs: test
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write         # lets the job ask GitHub for an OIDC token for Google Cloud
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
         with:
-          # BuildKit's own image, also from the mirror instead of Docker Hub.
+          # BuildKit's own image, from Google's copy of Docker Hub instead of Docker Hub.
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
-      - name: Build the image (not pushed yet)
+      # Only a push to main logs in and pushes. PRs build the image and throw it away.
+      - name: Log in to Google Cloud
+        id: auth
+        if: github.event_name == 'push'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+          token_format: access_token
+      - name: Log in to Artifact Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ vars.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+      - name: Build the image (and on main, push it)
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
-          push: false
-          tags: ${{ env.REPO }}:${{ github.sha }}
+          push: ${{ github.event_name == 'push' }}
+          # PRs don't use the registry name: Dependabot's runs can't read org variables.
+          tags: ${{ github.event_name == 'push' && format('{0}:{1}', env.IMAGE, github.sha) || format('{0}:{1}', env.REPO, github.sha) }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # After every merge into main: the image just built goes to namespace dev.
+  deploy-dev:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev
+    concurrency:              # one deploy at a time; a newer one waits instead of cancelling
+      group: deploy-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out platform (environment values)
+        uses: actions/checkout@v7
+        with:
+          repository: Sanki-funky/platform
+          path: .platform
+      - name: Record which platform commit supplied the values
+        run: echo "platform $(git -C .platform rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Deploy to dev
+        run: |
+          helm upgrade --install "$SERVICE" helm \
+            -f ".platform/deploy/environments/dev/$REPO.yaml" \
+            --namespace dev --create-namespace \
+            --set image.repository="$IMAGE" \
+            --set image.tag="$GITHUB_SHA" \
+            --wait --timeout 10m
+      - name: Smoke test
+        run: helm test "$SERVICE" --namespace dev --logs
+
+  # Manual run (Actions → this workflow → Run workflow, on main): deploys an image
+  # that dev already ran to namespace prod, after the other teammate approves.
+  deploy-prod:
+    needs: test
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: prod         # waits here for the required reviewer
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out platform (environment values)
+        uses: actions/checkout@v7
+        with:
+          repository: Sanki-funky/platform
+          path: .platform
+      - name: Record which platform commit supplied the values
+        run: echo "platform $(git -C .platform rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Pick the tag and check that its image exists
+        env:
+          TAG: ${{ inputs.image_tag || github.sha }}   # through env, never pasted into the script
+        run: |
+          [[ "$TAG" =~ ^[0-9a-f]{40}$ ]] || { echo "image_tag must be a full commit SHA"; exit 1; }
+          gcloud artifacts docker images describe "$IMAGE:$TAG" > /dev/null
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "image $IMAGE:$TAG" >> "$GITHUB_STEP_SUMMARY"
+      - uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Deploy to prod
+        run: |
+          helm upgrade --install "$SERVICE" helm \
+            -f ".platform/deploy/environments/prod/$REPO.yaml" \
+            --namespace prod --create-namespace \
+            --set image.repository="$IMAGE" \
+            --set image.tag="$TAG" \
+            --wait --timeout 10m
+      - name: Smoke test
+        run: helm test "$SERVICE" --namespace prod --logs
