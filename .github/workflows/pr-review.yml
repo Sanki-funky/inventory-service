@@ -63,8 +63,12 @@ jobs:
           mkdir .review
           gh pr diff "$PR" -R "$REPO" > .review/changes.diff
           gh pr view "$PR" -R "$REPO" --json title,body,files > .review/pull-request.json
+          # The repo is public, so anyone can comment. Only the bot's and the team's
+          # comments go to the reviewer, so an outsider can't talk it out of a finding.
           gh api "repos/$REPO/pulls/$PR/comments" --paginate \
-            --jq '.[] | {path, line, author: .user.login, body}' > .review/earlier-comments.jsonl
+            --jq '.[]
+              | select(.user.login == "github-actions[bot]" or (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR")))
+              | {path, line, author: .user.login, body}' > .review/earlier-comments.jsonl
 
       - name: Review
         id: review
